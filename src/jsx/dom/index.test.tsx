@@ -3557,6 +3557,145 @@ describe('DOM', () => {
     })
   })
 
+  describe('unmount', () => {
+    // count the DOM removals of elements and text nodes
+    const spyRemove = () => {
+      const element = vi.spyOn(dom.window.Element.prototype, 'remove')
+      const text = vi.spyOn(dom.window.CharacterData.prototype, 'remove')
+      return () => element.mock.calls.length + text.mock.calls.length
+    }
+
+    it('removes only the root element of a subtree, and cleans up the descendants', async () => {
+      const cleanup = vi.fn()
+      const ref = (el: HTMLElement | null) => () => cleanup(el?.tagName)
+      let setShow: (show: boolean) => void = () => {}
+      const App = () => {
+        const [show, _setShow] = useState(true)
+        setShow = _setShow
+        return (
+          <div>
+            {show && (
+              <section>
+                <p ref={ref}>
+                  <span>text</span>
+                </p>
+              </section>
+            )}
+            <button />
+          </div>
+        )
+      }
+      render(<App />, root)
+      expect(root.innerHTML).toBe(
+        '<div><section><p><span>text</span></p></section><button></button></div>'
+      )
+      const removals = spyRemove()
+      setShow(false)
+      await Promise.resolve()
+      expect(root.innerHTML).toBe('<div><button></button></div>')
+      expect(removals()).toBe(1)
+      expect(cleanup).toHaveBeenCalledWith('P')
+    })
+
+    it('empties the container at once when all the children are removed', async () => {
+      const cleanup = vi.fn()
+      let setItems: (items: number[]) => void = () => {}
+      const App = () => {
+        const [items, _setItems] = useState([1, 2, 3])
+        setItems = _setItems
+        return (
+          <ul>
+            {items.map((i) => (
+              <li key={i} ref={() => () => cleanup(i)}>
+                <span>{i}</span>
+              </li>
+            ))}
+          </ul>
+        )
+      }
+      render(<App />, root)
+      expect(root.innerHTML).toBe(
+        '<ul><li><span>1</span></li><li><span>2</span></li><li><span>3</span></li></ul>'
+      )
+      const removals = spyRemove()
+      setItems([])
+      await Promise.resolve()
+      expect(root.innerHTML).toBe('<ul></ul>')
+      expect(removals()).toBe(0)
+      expect(cleanup.mock.calls).toEqual([[1], [2], [3]])
+
+      setItems([4, 5])
+      await Promise.resolve()
+      expect(root.innerHTML).toBe('<ul><li><span>4</span></li><li><span>5</span></li></ul>')
+    })
+
+    it('replaces all the children at once', async () => {
+      let setItems: (items: number[]) => void = () => {}
+      const App = () => {
+        const [items, _setItems] = useState([1, 2])
+        setItems = _setItems
+        return (
+          <ul>
+            {items.map((i) => (
+              <li key={i}>{i}</li>
+            ))}
+          </ul>
+        )
+      }
+      render(<App />, root)
+      const removals = spyRemove()
+      setItems([3, 4, 5])
+      await Promise.resolve()
+      expect(root.innerHTML).toBe('<ul><li>3</li><li>4</li><li>5</li></ul>')
+      expect(removals()).toBe(0)
+    })
+
+    it('keeps the children that hono did not render', async () => {
+      let setItems: (items: number[]) => void = () => {}
+      const App = () => {
+        const [items, _setItems] = useState([1, 2])
+        setItems = _setItems
+        return (
+          <ul
+            ref={(el: HTMLElement | null) => {
+              if (el && !el.querySelector('.extra')) {
+                const extra = document.createElement('li')
+                extra.className = 'extra'
+                el.appendChild(extra)
+              }
+            }}
+          >
+            {items.map((i) => (
+              <li key={i}>{i}</li>
+            ))}
+          </ul>
+        )
+      }
+      render(<App />, root)
+      // the ref is called before the children are appended
+      expect(root.innerHTML).toBe('<ul><li class="extra"></li><li>1</li><li>2</li></ul>')
+      setItems([])
+      await Promise.resolve()
+      expect(root.innerHTML).toBe('<ul><li class="extra"></li></ul>')
+    })
+
+    it('removes the children of a portal in a removed element', async () => {
+      let setShow: (show: boolean) => void = () => {}
+      const App = () => {
+        const [show, _setShow] = useState(true)
+        setShow = _setShow
+        return <div>{show && <section>{createPortal(<p>portal</p>, document.body)}</section>}</div>
+      }
+      render(<App />, root)
+      expect(document.body.innerHTML).toBe(
+        '<div id="root"><div><section></section></div></div><p>portal</p>'
+      )
+      setShow(false)
+      await Promise.resolve()
+      expect(document.body.innerHTML).toBe('<div id="root"><div></div></div>')
+    })
+  })
+
   describe('SVG', () => {
     it('simple', () => {
       const App = () => {

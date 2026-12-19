@@ -125,7 +125,9 @@ const signalToText = (value: unknown): string =>
 let nameSpaceContext: JSXContext<string> | undefined = undefined
 export const getNameSpaceContext = () => nameSpaceContext
 
-const isNodeString = (node: Node): node is NodeString => 't' in (node as NodeString)
+// `t` is always a string in a NodeString. A property load is faster than the `in` operator on
+// the many shapes of the nodes.
+const isNodeString = (node: Node): node is NodeString => (node as NodeString).t !== undefined
 
 const eventCache: Record<string, [string, boolean]> = {
   // pre-define events that are used very frequently
@@ -408,7 +410,10 @@ const findInsertBefore = (node: Node | undefined): SupportedElement | Text | und
   return node?.e
 }
 
-const removeNode = (node: Node): void => {
+// `removedParent` is the element of the closest ancestor that is removed in the same call. A node
+// whose element is still its child leaves the document with it, so it is not removed one by one.
+const removeNode = (node: Node, removedParent?: ParentNode): void => {
+  const el = node.e
   if (!isNodeString(node)) {
     const stash = node[DOM_STASH]
     if (stash?.[1][STASH_EFFECT]) {
@@ -416,35 +421,100 @@ const removeNode = (node: Node): void => {
       delete stash[1][STASH_EFFECT]
     }
 
-    refCleanupMap.get(node.e as Element)?.()
-    const bindings = signalBindingMap.get(node.e as Element)
-    if (bindings) {
-      for (const key in bindings) {
-        bindings[key][0]()
+    if (el) {
+      refCleanupMap.get(el as Element)?.()
+      const bindings = signalBindingMap.get(el as Element)
+      if (bindings) {
+        for (const key in bindings) {
+          bindings[key][0]()
+        }
+        signalBindingMap.delete(el as Element)
       }
-      signalBindingMap.delete(node.e as Element)
     }
-    if (node.p === 2) {
-      node.vC?.forEach((n) => (n.p = 2))
+    const children = node.vC
+    if (children) {
+      if (node.p === 2) {
+        for (let i = 0; i < children.length; i++) {
+          children[i].p = 2
+        }
+      }
+      // The children of an element are removed with it, unless the element is preserved.
+      // A component or a fragment has no element, so its children are in `removedParent` if any.
+      const childParent = node.p ? undefined : (el as SupportedElement | undefined) || removedParent
+      for (let i = 0; i < children.length; i++) {
+        removeNode(children[i], childParent)
+      }
     }
-    node.vC?.forEach(removeNode)
   } else if (node.u) {
     node.u()
     node.u = undefined
   }
   if (!node.p) {
-    node.e?.remove()
-    delete node.e
+    if (el && el.parentNode !== removedParent) {
+      el.remove()
+    }
+    // assign instead of `delete`, which turns the node into a slow dictionary-mode object
+    node.e = undefined
   }
   if (typeof node.tag === 'function') {
     node.g?.()
-    delete node.g
+    node.g = undefined
     updateMap.delete(node)
     fallbackUpdateFnArrayMap.delete(node)
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     delete (node as any)[DOM_STASH][3] // delete explicitly for avoid circular reference
     node.a = true
   }
+}
+
+// The parent of the DOM nodes of `node`. A preserved node is not removed, so it has none.
+const findDomParent = (node: Node): Container | undefined => {
+  if (node.p) {
+    return undefined
+  }
+  if (node.e) {
+    return (node.e.parentNode as Container | null) || undefined
+  }
+  for (const child of node.vC || []) {
+    const parent = findDomParent(child)
+    if (parent) {
+      return parent
+    }
+  }
+  return undefined
+}
+
+// The number of DOM nodes of `node` that are direct children of `parent`.
+const countChildrenIn = (node: Node, parent: Container): number =>
+  node.p
+    ? 0
+    : node.e
+      ? +(node.e.parentNode === parent)
+      : (node.vC?.reduce((sum, n) => sum + countChildrenIn(n, parent), 0) ?? 0)
+
+const removeNodes = (nodes: Node[]): void => {
+  // Empty a parent at once if all its children are removed. Removing the elements one by one costs
+  // much more, e.g. each removal invalidates the styles of the following siblings with :nth-child.
+  const parents = nodes.map(findDomParent)
+  const counts = new Map<Container, number>()
+  nodes.forEach((node, i) => {
+    const parent = parents[i]
+    if (parent) {
+      counts.set(parent, (counts.get(parent) || 0) + countChildrenIn(node, parent))
+    }
+  })
+  const emptied = new Set<Container>()
+  counts.forEach((count, parent) => {
+    if (count === parent.childNodes.length) {
+      emptied.add(parent)
+    }
+  })
+  // clean up in the original order, and remove the DOM nodes one by one only where needed
+  nodes.forEach((node, i) => {
+    const parent = parents[i]
+    removeNode(node, parent && emptied.has(parent) ? parent : undefined)
+  })
+  emptied.forEach((parent) => (parent.textContent = ''))
 }
 
 const apply = (node: NodeObject, container: Container, isNew: boolean): void => {
@@ -471,7 +541,9 @@ const applyNodeObject = (node: NodeObject, container: Container, isNew: boolean)
   const remove: Node[] = []
   const callbacks: EffectData[] = []
   getNextChildren(node, container, next, remove, callbacks)
-  remove.forEach(removeNode)
+  if (remove.length) {
+    removeNodes(remove)
+  }
 
   const childNodes = (isNew ? undefined : container.childNodes) as NodeListOf<ChildNode>
   let offset: number
