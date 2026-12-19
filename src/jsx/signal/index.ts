@@ -27,6 +27,8 @@ export interface Signal<T> extends ReadonlySignal<T> {
 }
 
 // A signal has `s`. An effect and a component have `d`. A computed has both.
+// The signals, the computeds and the effects are class instances, so that they share the shape and
+// the methods: an object literal with an accessor gets its own hidden class per object.
 type Reactive = {
   v: number // version. incremented when the value changes
   s?: Set<Reactive> // subscribers
@@ -70,7 +72,12 @@ let batchDepth = 0
 let isScheduled = false
 let isFlushing = false
 let isServerRender = false
-const pendingEffects: Set<() => void> = new Set()
+// an effect, or the re-render of a component, to run with the effects
+type Runnable = { e: () => void }
+const pendingEffects: Set<Runnable> = new Set()
+
+// The value that `subscribe()` reads. A signal and a computed implement it.
+type Readable<T> = { _read(): T }
 
 // A computed subscribes to its dependencies only while it has subscribers. So a computed that
 // nobody subscribes to is not referenced by its dependencies, and can be collected.
@@ -98,8 +105,11 @@ const track = (source: Reactive): void => {
 }
 
 const untrack = (observer: Reactive): void => {
-  observer.d!.forEach((_, source) => unsubscribe(source, observer))
-  observer.d!.clear()
+  // Map#clear() allocates a new table even if the map is empty, as it is on the first run
+  if (observer.d!.size) {
+    observer.d!.forEach((_, source) => unsubscribe(source, observer))
+    observer.d!.clear()
+  }
 }
 
 const isStale = (observer: Reactive): boolean => {
@@ -141,7 +151,13 @@ const flush = (): void => {
           // skip the one that was disposed or already run by the others in this loop
           if (pendingEffects.delete(run)) {
             // batch() may be called in a component or a computed, so do not track here
-            runWith(undefined, run)
+            const prev = currentObserver
+            currentObserver = undefined
+            try {
+              run.e()
+            } finally {
+              currentObserver = prev
+            }
           }
         } catch (e) {
           // run the remaining effects, then throw the first error
@@ -169,20 +185,25 @@ const notify = (source: Reactive): void => {
   }
 }
 
-const createSubscribe =
-  <T>(read: () => T) =>
-  (fn: (value: T) => void): (() => void) => {
-    let initialized = false
-    let prev: T
-    return effect(() => {
-      const value = read()
-      if (!initialized || !Object.is(prev, value)) {
-        initialized = true
-        prev = value
-        untracked(() => fn(value))
+const subscribeTo = <T>(source: Readable<T>, fn: (value: T) => void): (() => void) => {
+  let initialized = false
+  let prev: T
+  return effect(() => {
+    const value = source._read()
+    if (!initialized || !Object.is(prev, value)) {
+      initialized = true
+      prev = value
+      // untracked, without a closure per call
+      const observer = currentObserver
+      currentObserver = undefined
+      try {
+        fn(value)
+      } finally {
+        currentObserver = observer
       }
-    })
-  }
+    }
+  })
+}
 
 // A signal created outside a component is shared by all requests on the server. The server render
 // reads it as it was created.
@@ -197,137 +218,185 @@ const warnSharedWrite = (): void => {
   }
 }
 
-const createSignal = <T>(initialValue: T): Signal<T> => {
-  let value = initialValue
-  const reactive: Reactive = { v: 0, s: new Set() }
-  const shared = !isServerRender
-  const read = () => {
-    if (shared && isServerRender) {
-      if (reactive.v) {
+// The fields are declared and assigned in the constructor instead of class fields, which a bundler
+// that targets ES2020 or older turns into a helper call per field.
+// `peek` and `subscribe` are own functions, so that they work when they are taken off the signal.
+class SignalImpl<T> implements Signal<T>, Reactive, Readable<T> {
+  declare readonly [SIGNAL]: true
+  declare v: number
+  declare s: Set<Reactive>
+  declare _v: T // the value
+  declare _i: T // the initial value, which the server render reads if the signal is shared
+  declare _h: boolean // created outside of a server render, so shared by all requests on the server
+  declare peek: () => T
+  declare subscribe: (fn: (value: T) => void) => () => void
+  constructor(initialValue: T) {
+    this.v = 0
+    this.s = new Set()
+    this._v = initialValue
+    this._i = initialValue
+    this._h = !isServerRender
+    this.peek = () => (this._h && isServerRender ? this._i : this._v)
+    this.subscribe = (fn) => subscribeTo(this, fn)
+  }
+  _read(): T {
+    if (this._h && isServerRender) {
+      if (this.v) {
         warnSharedWrite()
       }
-      return initialValue
+      return this._i
     }
-    track(reactive)
-    return value
+    track(this)
+    return this._v
   }
-  return {
-    [SIGNAL]: true,
-    get value() {
-      return read()
-    },
-    set value(newValue: T) {
-      if (!Object.is(value, newValue)) {
-        value = newValue
-        reactive.v++
-        globalVersion++
-        notify(reactive)
-      }
-    },
-    peek: () => (shared && isServerRender ? initialValue : value),
-    subscribe: createSubscribe(read),
+  get value(): T {
+    return this._read()
+  }
+  set value(newValue: T) {
+    if (!Object.is(this._v, newValue)) {
+      this._v = newValue
+      this.v++
+      globalVersion++
+      notify(this)
+    }
   }
 }
+;(SignalImpl.prototype as { [SIGNAL]: true })[SIGNAL] = true
 
-const createComputed = <T>(fn: () => T): ReadonlySignal<T> => {
-  let value: T
-  let error: unknown
-  let state = 0 // 0: not computed, 1: computing, 2: has a value, 3: has an error
-  let isNotified = false // a dependency may have changed. it is notified only while it has subscribers
-  let checkedAt = -1 // `globalVersion` when it was confirmed to be up to date
-  const reactive: Reactive = {
-    v: 0,
-    s: new Set(),
-    d: new Map(),
-    n: () => {
-      if (!isNotified) {
-        isNotified = true
-        notify(reactive)
+class ComputedImpl<T> implements ReadonlySignal<T>, Reactive, Readable<T> {
+  declare readonly [SIGNAL]: true
+  declare v: number
+  declare s: Set<Reactive>
+  declare d: Map<Reactive, number>
+  declare _f: () => T // the function to compute the value
+  declare _v: T | undefined // the value
+  declare _e: unknown // the error
+  declare _st: number // 0: not computed, 1: computing, 2: has a value, 3: has an error
+  declare _nt: boolean // a dependency may have changed. it is notified only while it has subscribers
+  declare _ck: number // `globalVersion` when it was confirmed to be up to date
+  declare _h: boolean // created outside of a server render, so shared by all requests on the server
+  declare peek: () => T
+  declare subscribe: (fn: (value: T) => void) => () => void
+  constructor(fn: () => T) {
+    this.v = 0
+    this.s = new Set()
+    this.d = new Map()
+    this._f = fn
+    this._v = undefined
+    this._e = undefined
+    this._st = 0
+    this._nt = false
+    this._ck = -1
+    this._h = !isServerRender
+    // untracked, without a closure per call
+    this.peek = () => {
+      const prev = currentObserver
+      currentObserver = undefined
+      try {
+        return this._read()
+      } finally {
+        currentObserver = prev
       }
-    },
-    r: () => {
-      if (state === 1) {
-        throw new Error('Cycle detected')
-      }
-      // With subscribers, it is notified of a change. Without them, nothing has changed if no
-      // signal was written since the last check.
-      if (state && (reactive.s!.size ? !isNotified : checkedAt === globalVersion)) {
-        return
-      }
-      if (!state || isStale(reactive)) {
-        const prevState = state
-        const prevValue = value
-        untrack(reactive)
-        state = 1
-        try {
-          value = runWith(reactive, fn)
-          state = 2
-        } catch (e) {
-          error = e
-          state = 3
-        }
-        if (state === 3 || state !== prevState || !Object.is(prevValue, value)) {
-          reactive.v++
-        }
-      }
-      isNotified = false
-      checkedAt = globalVersion
-    },
-  }
-  const shared = !isServerRender
-  const read = () => {
-    if (shared && isServerRender) {
-      return fn()
     }
-    reactive.r!()
-    track(reactive)
-    if (state === 3) {
-      throw error
-    }
-    return value
+    this.subscribe = (fn) => subscribeTo(this, fn)
   }
-  return {
-    [SIGNAL]: true,
-    get value() {
-      return read()
-    },
-    peek: () => untracked(read),
-    subscribe: createSubscribe(read),
+  n(): void {
+    if (!this._nt) {
+      this._nt = true
+      notify(this)
+    }
+  }
+  r(): void {
+    if (this._st === 1) {
+      throw new Error('Cycle detected')
+    }
+    // With subscribers, it is notified of a change. Without them, nothing has changed if no
+    // signal was written since the last check.
+    if (this._st && (this.s.size ? !this._nt : this._ck === globalVersion)) {
+      return
+    }
+    if (!this._st || isStale(this)) {
+      const prevState = this._st
+      const prevValue = this._v
+      untrack(this)
+      this._st = 1
+      try {
+        this._v = runWith(this, this._f)
+        this._st = 2
+      } catch (e) {
+        this._e = e
+        this._st = 3
+      }
+      if (this._st === 3 || this._st !== prevState || !Object.is(prevValue, this._v)) {
+        this.v++
+      }
+    }
+    this._nt = false
+    this._ck = globalVersion
+  }
+  _read(): T {
+    if (this._h && isServerRender) {
+      return this._f()
+    }
+    this.r()
+    track(this)
+    if (this._st === 3) {
+      throw this._e
+    }
+    return this._v as T
+  }
+  get value(): T {
+    return this._read()
   }
 }
+;(ComputedImpl.prototype as { [SIGNAL]: true })[SIGNAL] = true
 
-const createEffect = (fn: () => void | (() => void)): (() => void) => {
-  let cleanup: void | (() => void)
-  let hasRun = false
-  let disposed = false
-  const runCleanup = () => {
-    const c = cleanup
-    cleanup = undefined
+class EffectImpl implements Reactive, Runnable {
+  declare v: number
+  declare d: Map<Reactive, number>
+  declare _f: () => void | (() => void) // the function to run
+  declare _c: void | (() => void) // the cleanup returned by the last run
+  declare _r: boolean // has run
+  declare _x: boolean // disposed
+  constructor(fn: () => void | (() => void)) {
+    this.v = 0
+    this.d = new Map()
+    this._f = fn
+    this._c = undefined
+    this._r = false
+    this._x = false
+    this.e()
+  }
+  n(): void {
+    pendingEffects.add(this)
+  }
+  e(): void {
+    // a computed may be notified but not changed, so check the versions
+    if (!this._x && (!this._r || isStale(this))) {
+      this._r = true
+      this._cleanup()
+      untrack(this)
+      this._c = runWith(this, this._f)
+    }
+  }
+  _cleanup(): void {
+    const c = this._c
+    this._c = undefined
     if (c) {
       runWith(undefined, c)
     }
   }
-  const run = () => {
-    // a computed may be notified but not changed, so check the versions
-    if (!disposed && (!hasRun || isStale(reactive))) {
-      hasRun = true
-      runCleanup()
-      untrack(reactive)
-      cleanup = runWith(reactive, fn)
-    }
+  _dispose(): void {
+    this._x = true
+    pendingEffects.delete(this)
+    untrack(this)
+    this._cleanup()
   }
-  const reactive: Reactive = {
-    v: 0,
-    d: new Map(),
-    n: () => pendingEffects.add(run),
-  }
-  run()
-  return () => {
-    disposed = true
-    pendingEffects.delete(run)
-    untrack(reactive)
-    runCleanup()
-  }
+}
+
+const createEffect = (fn: () => void | (() => void)): (() => void) => {
+  const effect = new EffectImpl(fn)
+  return () => effect._dispose()
 }
 
 /**
@@ -352,12 +421,12 @@ export const batch = <T>(fn: () => T): T => {
 // for the DOM renderer. `onChange` runs with the effects when a signal read in the scope changes
 signalHook.s = (onChange) => {
   const created: unknown[][] = []
-  const run = () => isStale(observer) && onChange()
   const rendered: Reactive = { v: 0, s: new Set() }
-  const observer: Reactive = {
+  const observer: Reactive & Runnable = {
     v: 0,
     d: new Map(),
-    n: () => pendingEffects.add(run),
+    n: () => pendingEffects.add(observer),
+    e: () => isStale(observer) && onChange(),
     h: created,
     p: rendered,
   }
@@ -375,7 +444,7 @@ signalHook.s = (onChange) => {
     }
     untrack(observer)
     // it is rendered or unmounted now, so the pending re-render is not needed
-    pendingEffects.delete(run)
+    pendingEffects.delete(observer)
     if (fn) {
       observer.i = 0
       try {
@@ -433,7 +502,10 @@ signalHook.r = (fn) => {
  * ```
  */
 export const signal = <T>(initialValue: T): Signal<T> =>
-  perComponent(0, (getInitialValue) => createSignal(getInitialValue()), initialValue)
+  // outside a component, skip perComponent() and the closures for it
+  currentObserver?.h
+    ? perComponent(0, (getInitialValue) => new SignalImpl(getInitialValue()), initialValue)
+    : new SignalImpl(initialValue)
 
 /**
  * Create a read-only signal derived from other signals.
@@ -448,19 +520,22 @@ export const signal = <T>(initialValue: T): Signal<T> =>
  * The behavior in a component might be changed.
  */
 export const computed = <T>(fn: () => T): ReadonlySignal<T> =>
-  perComponent(
-    1,
-    (getFn) => {
-      const rendered = currentObserver?.p
-      return createComputed(() => {
-        if (rendered) {
-          track(rendered)
-        }
-        return getFn()()
-      })
-    },
-    fn
-  )
+  // outside a component, skip perComponent() and the closures for it
+  currentObserver?.h
+    ? perComponent(
+        1,
+        (getFn) => {
+          const rendered = currentObserver?.p
+          return new ComputedImpl(() => {
+            if (rendered) {
+              track(rendered)
+            }
+            return getFn()()
+          })
+        },
+        fn
+      )
+    : new ComputedImpl(fn)
 
 /**
  * Run `fn` immediately, and re-run it whenever the signals read in it change.
@@ -480,7 +555,12 @@ export const computed = <T>(fn: () => T): ReadonlySignal<T> =>
  * @returns A function to dispose the effect.
  */
 export const effect = (fn: () => void | (() => void)): (() => void) =>
-  isServerRender ? () => {} : perComponent(2, (getFn) => createEffect(() => getFn()()), fn)
+  isServerRender
+    ? () => {}
+    : // outside a component, skip perComponent() and the closures for it
+      currentObserver?.h
+      ? perComponent(2, (getFn) => createEffect(() => getFn()()), fn)
+      : createEffect(fn)
 
 /**
  * Run `fn` without tracking the signals read in it.
