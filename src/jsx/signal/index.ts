@@ -51,17 +51,16 @@ const throwOrderError = (): never => {
 }
 
 // In a component, return the one created by the same call in the first render.
-// `getArg` returns the argument of the latest render.
+// `getArg` returns the argument of the latest render. Called only in a component: outside one, the
+// callers create it directly.
 const perComponent = <T, A>(kind: number, create: (getArg: () => A) => T, arg: A): T => {
-  const observer = currentObserver
-  if (!observer?.h) {
-    return create(() => arg)
-  }
+  const observer = currentObserver!
+  const created = observer.h!
   const index = observer.i!++
-  if (observer.c !== undefined && (index >= observer.c || observer.h[index][2] !== kind)) {
+  if (observer.c !== undefined && (index >= observer.c || created[index][2] !== kind)) {
     throwOrderError()
   }
-  const slot = (observer.h[index] ||= [undefined, undefined, kind]) as [T?, A?, number?]
+  const slot = (created[index] ||= [undefined, undefined, kind]) as [T?, A?, number?]
   slot[1] = arg
   return (slot[0] ||= create(() => slot[1] as A))
 }
@@ -185,10 +184,13 @@ const notify = (source: Reactive): void => {
   }
 }
 
+// what effect() and subscribe() return on the server
+const noop = (): void => {}
+
 const subscribeTo = <T>(source: Reactive & Readable<T>, fn: (value: T) => void): (() => void) => {
   if (isServerRender) {
     // like effect(), it does nothing on the server
-    return () => {}
+    return noop
   }
   if (!currentObserver?.h) {
     const subscription = new SubscriptionImpl(source, fn)
@@ -254,21 +256,20 @@ class SubscriptionImpl<T> implements Reactive, Runnable {
     pendingEffects.add(this)
   }
   e(): void {
-    if (this._x) {
-      return
-    }
-    // read and call `fn` untracked, so that an outer observer does not depend on them
-    const prev = currentObserver
-    currentObserver = undefined
-    try {
-      const value = this._s._read()
-      if (!this._i || !Object.is(this._p, value)) {
-        this._i = true
-        this._p = value
-        this._f(value)
+    if (!this._x) {
+      // read and call `fn` untracked, so that an outer observer does not depend on them
+      const prev = currentObserver
+      currentObserver = undefined
+      try {
+        const value = this._s._read()
+        if (!this._i || !Object.is(this._p, value)) {
+          this._i = true
+          this._p = value
+          this._f(value)
+        }
+      } finally {
+        currentObserver = prev
       }
-    } finally {
-      currentObserver = prev
     }
   }
   _dispose(): void {
@@ -600,11 +601,10 @@ export const computed = <T>(fn: () => T): ReadonlySignal<T> =>
     ? perComponent(
         1,
         (getFn) => {
-          const rendered = currentObserver?.p
+          // the scope of a component has it
+          const rendered = currentObserver!.p!
           return new ComputedImpl(() => {
-            if (rendered) {
-              track(rendered)
-            }
+            track(rendered)
             return getFn()()
           })
         },
@@ -631,7 +631,7 @@ export const computed = <T>(fn: () => T): ReadonlySignal<T> =>
  */
 export const effect = (fn: () => void | (() => void)): (() => void) =>
   isServerRender
-    ? () => {}
+    ? noop
     : // outside a component, skip perComponent() and the closures for it
       currentObserver?.h
       ? perComponent(2, (getFn) => createEffect(() => getFn()()), fn)
