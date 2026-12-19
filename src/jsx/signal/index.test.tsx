@@ -108,6 +108,49 @@ describe('signal', () => {
       })
       expect(fn.mock.calls).toEqual([[true], [false]])
     })
+
+    it('should call the callback with the up-to-date value of a computed read before', async () => {
+      const count = signal(1)
+      const double = computed(() => count.value * 2)
+      expect(double.value).toBe(2)
+      // the computed has no subscribers, so it is not notified of this
+      count.value = 2
+      const fn = vi.fn()
+      const unsubscribe = double.subscribe(fn)
+      expect(fn.mock.calls).toEqual([[4]])
+      count.value = 3
+      await Promise.resolve()
+      expect(fn.mock.calls).toEqual([[4], [6]])
+      unsubscribe()
+    })
+
+    it('should not make the outer effect depend on the signal', async () => {
+      const count = signal(0)
+      const values: number[] = []
+      const outer = vi.fn(() => {
+        count.subscribe((v) => values.push(v))
+      })
+      effect(outer)
+      count.value = 1
+      await Promise.resolve()
+      expect(outer).toHaveBeenCalledTimes(1)
+      expect(values).toEqual([0, 1])
+    })
+
+    it('should be safe to unsubscribe twice', async () => {
+      const count = signal(0)
+      const double = computed(() => count.value * 2)
+      const fn = vi.fn()
+      const unsubscribe = double.subscribe(fn)
+      const other = vi.fn()
+      double.subscribe(other)
+      unsubscribe()
+      unsubscribe()
+      count.value = 1
+      await Promise.resolve()
+      expect(fn.mock.calls).toEqual([[0]])
+      expect(other.mock.calls).toEqual([[0], [2]])
+    })
   })
 })
 

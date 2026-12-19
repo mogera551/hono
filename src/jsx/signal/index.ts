@@ -185,7 +185,16 @@ const notify = (source: Reactive): void => {
   }
 }
 
-const subscribeTo = <T>(source: Readable<T>, fn: (value: T) => void): (() => void) => {
+const subscribeTo = <T>(source: Reactive & Readable<T>, fn: (value: T) => void): (() => void) => {
+  if (isServerRender) {
+    // like effect(), it does nothing on the server
+    return () => {}
+  }
+  if (!currentObserver?.h) {
+    const subscription = new SubscriptionImpl(source, fn)
+    return () => subscription._dispose()
+  }
+  // In a component, it is an effect kept and disposed with the component, with `fn` of the latest render
   let initialized = false
   let prev: T
   return effect(() => {
@@ -203,6 +212,72 @@ const subscribeTo = <T>(source: Readable<T>, fn: (value: T) => void): (() => voi
       }
     }
   })
+}
+
+// A subscription by `subscribe()` outside a component. It depends only on its source, so it is linked
+// to the source directly, without an effect, the map of its dependencies and the closures for them.
+// It runs with the effects and calls `fn` when the value has changed, as the effect did.
+class SubscriptionImpl<T> implements Reactive, Runnable {
+  declare v: number
+  declare _s: Reactive & Readable<T> // the source
+  declare _f: (value: T) => void
+  declare _p: T | undefined // the value passed to `fn` last
+  declare _i: boolean // `fn` has been called
+  declare _x: boolean // disposed
+  constructor(source: Reactive & Readable<T>, fn: (value: T) => void) {
+    this.v = 0
+    this._s = source
+    this._f = fn
+    this._p = undefined
+    this._i = false
+    this._x = false
+    const prev = currentObserver
+    currentObserver = undefined
+    try {
+      let value: T
+      try {
+        value = source._read()
+      } finally {
+        // Link after reading, even if it threw, as an effect that tracked the source would be:
+        // a computed without subscribers checks if it is up to date when it is read, and it
+        // subscribes to its dependencies when it gets the first subscriber.
+        subscribe(source, this)
+      }
+      this._i = true
+      this._p = value
+      fn(value)
+    } finally {
+      currentObserver = prev
+    }
+  }
+  n(): void {
+    pendingEffects.add(this)
+  }
+  e(): void {
+    if (this._x) {
+      return
+    }
+    // read and call `fn` untracked, so that an outer observer does not depend on them
+    const prev = currentObserver
+    currentObserver = undefined
+    try {
+      const value = this._s._read()
+      if (!this._i || !Object.is(this._p, value)) {
+        this._i = true
+        this._p = value
+        this._f(value)
+      }
+    } finally {
+      currentObserver = prev
+    }
+  }
+  _dispose(): void {
+    if (!this._x) {
+      this._x = true
+      pendingEffects.delete(this)
+      unsubscribe(this._s, this)
+    }
+  }
 }
 
 // A signal created outside a component is shared by all requests on the server. The server render
