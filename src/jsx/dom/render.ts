@@ -465,6 +465,26 @@ const findChildNodeIndex = (
   return
 }
 
+// The index of the first of the child nodes that are elements of `next`. It is usually the first
+// element of `next`, at the head of the child nodes. Only otherwise, e.g. after a reorder or after
+// the siblings before them, look for all of them.
+const findFirstChildIndex = (
+  childNodes: NodeListOf<ChildNode>,
+  next: Node[]
+): number | undefined => {
+  const first = next.find((n) => n.tag !== HONO_PORTAL_ELEMENT && n.e)?.e
+  if (!first) {
+    return
+  }
+  if (childNodes[0] === first) {
+    return 0
+  }
+  const elements = new Set<ChildNode | false | undefined>(
+    next.map((n) => n.tag !== HONO_PORTAL_ELEMENT && n.e)
+  )
+  return findChildNodeIndex(childNodes, (c) => elements.has(c))
+}
+
 const cancelBuild: symbol = Symbol()
 const applyNodeObject = (node: NodeObject, container: Container, isNew: boolean): void => {
   const next: Node[] = []
@@ -482,11 +502,13 @@ const applyNodeObject = (node: NodeObject, container: Container, isNew: boolean)
     offset = 0
   } else {
     const nextNode = findInsertBefore(node.nN)
-    const offsetByNextNode = findChildNodeIndex(childNodes, (c) => c === nextNode)
-    const nextElements = new Set<ChildNode | false | undefined>(
-      next.map((n) => n.tag !== HONO_PORTAL_ELEMENT && n.e)
-    )
-    const offsetByFirstChild = findChildNodeIndex(childNodes, (c) => nextElements.has(c))
+    // The next node is one of the child nodes only if it is a child of the container. It is not for
+    // an element, whose next node is its sibling, nor without a next node: do not look for it then.
+    const offsetByNextNode =
+      nextNode?.parentNode === container
+        ? findChildNodeIndex(childNodes, (c) => c === nextNode)
+        : undefined
+    const offsetByFirstChild = findFirstChildIndex(childNodes, next)
     if (
       offsetByNextNode !== undefined &&
       (offsetByFirstChild ?? offsetByNextNode) >= offsetByNextNode
